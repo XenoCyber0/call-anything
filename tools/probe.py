@@ -38,6 +38,12 @@ COMMON_VALUES: dict[str, list[Any]] = {
     "integer": [0, 1],
     "number": [0, 1],
     "boolean": [True, False],
+    # A required array or object argument used to get NO candidate at all,
+    # so the probe could never build a complete argument set for the tool
+    # and reported it unproven. An empty value is the cheapest thing that
+    # can satisfy the shape.
+    "array": [[]],
+    "object": [{}],
 }
 
 # Strings that are almost never valid but are worth one try because they
@@ -107,8 +113,22 @@ def _candidates(prop: dict[str, Any]) -> list[Any]:
     t = prop.get("type")
     if isinstance(t, list):
         t = t[0] if t else "string"
-    if isinstance(t, str) and t in COMMON_VALUES:
+    if t == "null":
+        out.append(None)
+    elif isinstance(t, str) and t in COMMON_VALUES:
         out.extend(COMMON_VALUES[t])
+
+    # Numeric bounds: 0 is a bad guess for `minimum: 1` and an even worse
+    # one for an id that must start at 100.
+    minimum = prop.get("minimum")
+    maximum = prop.get("maximum")
+    if isinstance(minimum, (int, float)) and not isinstance(minimum, bool):
+        out.insert(0, minimum)
+    if isinstance(minimum, (int, float)) and isinstance(maximum, (int, float)):
+        out = [v for v in out
+               if not isinstance(v, (int, float))
+               or isinstance(v, bool)
+               or minimum <= v <= maximum]
 
     # De-dup, drop useless values, keep order.
     seen: set[str] = set()
@@ -165,6 +185,22 @@ def _looks_like_missing_arg(code: str, message: str) -> bool:
     )
 
 
+def _neutral(prop: dict[str, Any]) -> Any:
+    """The least surprising value for a schema we have no candidate for."""
+    t = prop.get("type")
+    if isinstance(t, list):
+        t = t[0] if t else "string"
+    if t == "array":
+        return []
+    if t == "object":
+        return {}
+    if t == "boolean":
+        return False
+    if t in ("integer", "number"):
+        return 0
+    return "example"
+
+
 def plan_probes(tool: dict[str, Any], max_per_tool: int = 12) -> list[dict[str, Any]]:
     """Build the list of argument combinations to try for one tool.
 
@@ -191,6 +227,11 @@ def plan_probes(tool: dict[str, Any], max_per_tool: int = 12) -> list[dict[str, 
             cands = _candidates(rprop)
             if cands:
                 full[rname] = cands[0]
+            else:
+                # A required argument we have no guess for would make the
+                # full set invalid, so no combination could ever work.
+                # A neutral value at least lets the server tell us.
+                full[rname] = _neutral(rprop)
         if full:
             combos.append(full)
 

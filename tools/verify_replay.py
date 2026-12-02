@@ -14,9 +14,11 @@ server and compares the new output against the stored evidence.
 Exit codes:
     0  every replayed entry still matches
     1  at least one entry no longer matches (or the server refused)
+    2  nothing to replay (wrong --server, empty corpus) -- never a pass
 
-This is the honest answer to "how do I know the corpus is not lying?":
-someone, or some CI job, re-runs the calls.
+`--update` rewrites the evidence for entries that still match, promotes
+them to `verified_by: replayed`, and regenerates the index from the new
+corpus so the CI gate stays green.
 """
 from __future__ import annotations
 
@@ -30,12 +32,44 @@ REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(REPO, "tools"))
 
 import call_core as core                      # noqa: E402
-from seed_from_server import MCPClient, summarize_result  # noqa: E402
+from seed_from_server import (                 # noqa: E402
+    DEFAULT_TIMEOUT,
+    MCPClient,
+    MCPError,
+    split_command,
+    summarize_result,
+)
+from version import __version__                # noqa: E402
 
 
 def _is_error_evidence(evidence: str) -> bool:
-    """Does this recorded evidence represent a FAILURE?"""
-    return '"error"' in evidence or "isError" in evidence
+    """Does this recorded evidence represent a FAILURE?
+
+    Substring matching for the word "error" misfired on any successful
+    payload that happened to carry an `error: null` field (a common shape
+    for "no problem" results), so those entries were replayed as if they
+    were meant to fail. Parse the recorded payload instead.
+    """
+    text = (evidence or "").strip()
+    candidates = [text]
+    start, end = text.find("{"), text.rfind("}")
+    if start != -1 and end > start:
+        candidates.insert(0, text[start:end + 1])
+    for candidate in candidates:
+        try:
+            obj = json.loads(candidate)
+        except Exception:
+            continue
+        if isinstance(obj, dict):
+            if obj.get("isError") is True:
+                return True
+            # A tools/call result carrying only an error object.
+            if "error" in obj and len(obj) <= 2:
+                return True
+            result = obj.get("result")
+            if isinstance(result, dict) and result.get("isError") is True:
+                return True
+    return text.startswith("ERROR ")
 
 
 def comparable(evidence: str) -> str:
@@ -111,9 +145,18 @@ def main() -> int:
                     help="only replay entries whose id contains this")
     ap.add_argument("--update", action="store_true",
                     help="update evidence for entries that now match")
+    ap.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT,
+                    help=f"seconds to wait for each reply (default {DEFAULT_TIMEOUT:g})")
+    ap.add_argument("--version", action="version",
+                    version=f"call-anything {__version__}")
     args = ap.parse_args()
 
-    entries = core.load_corpus(args.corpus)
+    try:
+        entries = core.load_corpus(args.corpus)
+    except core.CorpusError as exc:
+        print(f"could not read the corpus: {exc}", file=sys.stderr)
+        return 2
+
     targets = [
         e for e in entries
         if e.server.lower() == args.server.lower()
@@ -134,7 +177,15 @@ def main() -> int:
         )
         return 2
 
-    client = MCPClient(args.cmd.split())
+    cmd = split_command(args.cmd)
+    if not cmd:
+        print("--cmd is empty", file=sys.stderr)
+        return 2
+    try:
+        client = MCPClient(cmd, timeout=args.timeout)
+    except MCPError as exc:
+        print(f"could not start the server: {exc}", file=sys.stderr)
+        return 1
     failures = 0
     matches = 0
     try:
@@ -143,7 +194,12 @@ def main() -> int:
         live_version = str(info.get("version", "") or "")
         print(f"replaying {len(targets)} entries against {args.server}\n")
         for e in targets:
-            resp = client.call(e.tool, e.arguments)
+            try:
+                resp = client.call(e.tool, e.arguments)
+            except MCPError as exc:
+                print(f"  FAIL {e.id}: {exc}")
+                failures += 1
+                continue
             ok, out = summarize_result(resp)
             want = comparable(e.evidence)
             got = comparable(out)
@@ -198,17 +254,22 @@ def main() -> int:
         client.close()
 
     if args.update:
-        import yaml
-        doc = {"version": 1, "calls": []}
-        for e in entries:
-            d = e.to_dict()
-            d.pop("call_id", None)
-            d.pop("is_verified", None)
-            doc["calls"].append(d)
-        with open(args.corpus, "w", encoding="utf-8") as fh:
-            yaml.safe_dump(doc, fh, sort_keys=False, allow_unicode=True,
-                           default_flow_style=False, width=100)
+        core.dump_corpus(entries, args.corpus)
         print(f"\ncorpus updated: {args.corpus}")
+        # The corpus and CALLS.md are two views of one dataset. Updating
+        # the corpus without regenerating the index left the very next
+        # `build_calls.py --check` red -- the same self-inflicted failure
+        # the seeder and record_call already had to stop causing.
+        try:
+            import build_calls
+            index = build_calls.regenerate_index(args.corpus)
+            print(f"regenerated {index}")
+        except Exception as exc:
+            print(
+                f"WARNING: could not regenerate the index ({exc}); "
+                f"run `python3 tools/build_calls.py` before committing",
+                file=sys.stderr,
+            )
 
     print(f"\n{matches} matched, {failures} failed")
     return 1 if failures else 0

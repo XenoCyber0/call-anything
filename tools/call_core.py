@@ -20,7 +20,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
+import tempfile
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -30,6 +32,11 @@ except ImportError:  # pragma: no cover - documented optional dep
     yaml = None
 
 DATA_FILE = "data/calls.yaml"
+CORPUS_VERSION = 1
+
+# An entry id ends up in a URL-ish context (MCP calls, markdown anchors), so
+# it must be a single token: no spaces, no control characters, no newlines.
+_ID_BAD = re.compile(r"[\s\x00-\x1f]")
 
 # How an invocation was proven to work.
 VERIFIED_BY = {
@@ -62,7 +69,17 @@ class CallEntry:
 
     @property
     def call_id(self) -> str:
-        """Stable identity of the CALL itself (server+tool+args)."""
+        """Stable identity of the CALL itself (server+tool+args).
+
+        Cached in the instance dict: `search()`, `find_by_call()` and the
+        MCP server all hash the same entry repeatedly, and each call used
+        to re-serialise and re-hash the arguments. The cache is safe
+        because identity only covers server/tool/arguments, and nothing
+        mutates those after construction.
+        """
+        cached = self.__dict__.get("_call_id_cache")
+        if cached is not None:
+            return cached
         payload = json.dumps(
             {
                 "server": self.server,
@@ -72,7 +89,9 @@ class CallEntry:
             sort_keys=True,
             separators=(",", ":"),
         )
-        return hashlib.sha256(payload.encode()).hexdigest()[:12]
+        cid = hashlib.sha256(payload.encode()).hexdigest()[:12]
+        self.__dict__["_call_id_cache"] = cid
+        return cid
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -135,6 +154,12 @@ def load_corpus(path: str = DATA_FILE) -> list[CallEntry]:
         return []
     if not isinstance(raw, dict) or "calls" not in raw:
         raise CorpusError("corpus must be a mapping with a 'calls' key")
+    version = raw.get("version", CORPUS_VERSION)
+    if version != CORPUS_VERSION:
+        raise CorpusError(
+            f"unsupported corpus version {version!r}; this build reads "
+            f"version {CORPUS_VERSION}"
+        )
     items = raw.get("calls")
     if not isinstance(items, list):
         raise CorpusError("corpus 'calls' must be a list")
@@ -146,10 +171,25 @@ def load_corpus(path: str = DATA_FILE) -> list[CallEntry]:
         e = CallEntry.from_dict(item)
         if not e.id:
             raise CorpusError(f"entry #{i} has no id")
+        if _ID_BAD.search(e.id):
+            raise CorpusError(
+                f"entry id {e.id!r} contains whitespace or control characters"
+            )
         if not e.server:
             raise CorpusError(f"entry {e.id!r} has no server")
         if not e.tool:
             raise CorpusError(f"entry {e.id!r} has no tool")
+        if not isinstance(e.arguments, dict):
+            raise CorpusError(
+                f"entry {e.id!r}: arguments must be a mapping, got "
+                f"{type(e.arguments).__name__}"
+            )
+        if not isinstance(e.tags, list) or not all(
+            isinstance(t, str) for t in e.tags
+        ):
+            raise CorpusError(f"entry {e.id!r}: tags must be a list of strings")
+        if not isinstance(e.evidence, str):
+            raise CorpusError(f"entry {e.id!r}: evidence must be a string")
         if e.verified_by not in VERIFIED_BY:
             raise CorpusError(
                 f"entry {e.id!r} has unknown verified_by "
@@ -206,6 +246,35 @@ def validate_corpus(path: str = DATA_FILE) -> tuple[bool, list[str]]:
     return (not errors), errors
 
 
+def search_blob(e: CallEntry) -> str:
+    """The lowercased text a free-text query is matched against.
+
+    Built once per entry and memoised on the instance: the MCP server
+    answers many queries against the same loaded corpus, and rebuilding
+    this string for every entry on every query was the hot path.
+
+    Evidence is included because a precondition's error code often
+    appears ONLY in the recorded output. An agent searching for
+    `target_unavailable` should find the entry that documents it.
+    """
+    cached = e.__dict__.get("_search_blob_cache")
+    if cached is None:
+        cached = " ".join(
+            [
+                e.id,
+                e.server,
+                e.tool,
+                e.summary,
+                e.notes,
+                " ".join(e.tags),
+                json.dumps(e.arguments, sort_keys=True),
+                e.evidence,
+            ]
+        ).lower()
+        e.__dict__["_search_blob_cache"] = cached
+    return cached
+
+
 def search(
     entries: list[CallEntry],
     query: str = "",
@@ -216,35 +285,21 @@ def search(
 ) -> list[CallEntry]:
     """Search the corpus. All filters are ANDed; a blank filter is ignored."""
     q = query.strip().lower()
+    server_l = server.lower()
+    tool_l = tool.lower()
+    tag_l = tag.lower()
     out = []
     for e in entries:
         if verified_only and not e.is_verified:
             continue
-        if server and e.server.lower() != server.lower():
+        if server_l and e.server.lower() != server_l:
             continue
-        if tool and e.tool.lower() != tool.lower():
+        if tool_l and e.tool.lower() != tool_l:
             continue
-        if tag and tag.lower() not in [t.lower() for t in e.tags]:
+        if tag_l and tag_l not in (t.lower() for t in e.tags):
             continue
-        if q:
-            hay = " ".join(
-                [
-                    e.id,
-                    e.server,
-                    e.tool,
-                    e.summary,
-                    e.notes,
-                    " ".join(e.tags),
-                    json.dumps(e.arguments, sort_keys=True),
-                    # Evidence is included because a precondition's error
-                    # code often appears ONLY in the recorded output. An
-                    # agent searching for `target_unavailable` should
-                    # find the entry that documents it.
-                    e.evidence,
-                ]
-            ).lower()
-            if q not in hay:
-                continue
+        if q and q not in search_blob(e):
+            continue
         out.append(e)
     return out
 
@@ -252,6 +307,24 @@ def search(
 def get_entry(entries: list[CallEntry], entry_id: str) -> CallEntry | None:
     for e in entries:
         if e.id == entry_id:
+            return e
+    return None
+
+
+def find_by_call_id(
+    entries: list[CallEntry], call_id: str
+) -> CallEntry | None:
+    """Find an entry by the hash of its call.
+
+    Agents often have a `call_id` from an earlier `find_call` result and
+    no idea what the entry is called. Resolving by hash makes that turn
+    useful instead of a dead end.
+    """
+    want = (call_id or "").strip()
+    if not want:
+        return None
+    for e in entries:
+        if e.call_id == want:
             return e
     return None
 
@@ -273,6 +346,51 @@ def find_by_call(
         if e.call_id == cid:
             return e
     return None
+
+
+def dump_corpus(entries: list[CallEntry], path: str = DATA_FILE) -> None:
+    """Write the corpus atomically.
+
+    Every writer (seeder, harness, replay updater, MCP record_call) used to
+    open the corpus in "w" mode and dump YAML straight into it. A crash, a
+    full disk or a Ctrl-C between the truncate and the last byte left a
+    half-written corpus -- the one file this project cannot afford to lose.
+
+    Write to a sibling temp file, fsync it, then os.replace() it over the
+    real path: the rename is atomic on POSIX and on Windows.
+    """
+    yml = _require_yaml()
+    doc = {"version": CORPUS_VERSION, "calls": []}
+    for e in entries:
+        d = e.to_dict()
+        # Derived fields are not part of the on-disk format.
+        d.pop("call_id", None)
+        d.pop("is_verified", None)
+        doc["calls"].append(d)
+
+    text = yml.safe_dump(
+        doc,
+        sort_keys=False,
+        allow_unicode=True,
+        default_flow_style=False,
+        width=100,
+    )
+
+    directory = os.path.dirname(os.path.abspath(path)) or "."
+    os.makedirs(directory, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=".calls-", suffix=".yaml", dir=directory)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 
 def next_id(entries: list[CallEntry], server: str, tool: str) -> str:

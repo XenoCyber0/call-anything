@@ -22,7 +22,10 @@ No model. No network. No API key. Just: run the server, see what works.
 Exit codes:
     0  at least one working call was found
     1  no working calls, or the server could not be reached
-    2  the server exposed no tools
+    2  the server exposed no tools (or --only matched none)
+
+Every request has a timeout (`--timeout`, default 30s), so a server that
+hangs fails the run instead of hanging CI.
 """
 from __future__ import annotations
 
@@ -37,12 +40,45 @@ sys.path.insert(0, os.path.join(REPO, "tools"))
 
 import call_core as core            # noqa: E402
 import probe as P                   # noqa: E402
-from seed_from_server import MCPClient  # noqa: E402
+from seed_from_server import (      # noqa: E402
+    DEFAULT_TIMEOUT,
+    MCPClient,
+    MCPError,
+    split_command,
+)
+from version import __version__     # noqa: E402
+
+
+class Paint:
+    """ANSI colour that switches itself off when nobody can see it.
+
+    The old harness wrote escape codes unconditionally, so CI logs and
+    piped output were full of `\x1b[0;32m` noise and the machine-readable
+    parts of the log could not be grepped.
+    """
+
+    def __init__(self, enabled: bool):
+        self.enabled = enabled
+
+    def __call__(self, code: str, text: str) -> str:
+        if not self.enabled:
+            return text
+        return f"\033[{code}m{text}\033[0m"
+
+
+def make_paint() -> Paint:
+    if os.environ.get("NO_COLOR") or os.environ.get("TERM") == "dumb":
+        return Paint(False)
+    try:
+        return Paint(bool(sys.stdout.isatty()))
+    except Exception:  # pragma: no cover - defensive
+        return Paint(False)
 
 
 def probe_server(client: MCPClient, tools: list[dict], max_per_tool: int,
-                 verbose: bool = True) -> dict[str, P.Finding]:
+                 verbose: bool = True, paint: Paint | None = None) -> dict[str, P.Finding]:
     """Probe every tool. Returns a Finding per tool."""
+    paint = paint or Paint(False)
     findings: dict[str, P.Finding] = {}
     for i, tool in enumerate(tools, 1):
         name = tool.get("name", "?")
@@ -50,7 +86,16 @@ def probe_server(client: MCPClient, tools: list[dict], max_per_tool: int,
             print(f"  [{i}/{len(tools)}] {name}", end="", flush=True)
         finding = P.Finding(tool=name)
         for args in P.plan_probes(tool, max_per_tool=max_per_tool):
-            resp = client.call(name, args)
+            try:
+                resp = client.call(name, args)
+            except MCPError as exc:
+                # A single tool that hangs or kills the connection must not
+                # take the whole run -- or the CI job -- down with it.
+                finding.errors.append(str(exc)[:300])
+                if verbose:
+                    print(" " + paint("0;31", f"! {type(exc).__name__}"),
+                          end="")
+                break
             p = P.summarise_probe(name, args, resp)
             kind = P.classify_failure(p)
             if not args:
@@ -65,7 +110,8 @@ def probe_server(client: MCPClient, tools: list[dict], max_per_tool: int,
                 finding.working.append(args)
                 finding.working_evidence.append(p.output)
                 if verbose:
-                    print(f" \033[0;32m+ {json.dumps(args)[:48]}\033[0m", end="")
+                    print(" " + paint("0;32", f"+ {json.dumps(args)[:48]}"),
+                          end="")
                 # One working call per tool is enough; stop probing it.
                 break
             elif kind == "precondition":
@@ -79,17 +125,18 @@ def probe_server(client: MCPClient, tools: list[dict], max_per_tool: int,
                 if not finding.precondition_args:
                     finding.precondition_args = dict(args)
                 if verbose:
-                    print(f" \033[0;33m~ precondition\033[0m", end="")
+                    print(" " + paint("0;33", "~ precondition"), end="")
                 break
             elif kind == "needs_args":
                 if verbose:
-                    print(f" \033[0;90m. needs args\033[0m", end="")
+                    print(" " + paint("0;90", ". needs args"), end="")
                 continue
             else:
                 if p.error_message and p.error_message not in finding.errors:
                     finding.errors.append(p.error_message)
                 if verbose:
-                    print(f" \033[0;31mx {json.dumps(args)[:40]}\033[0m", end="")
+                    print(" " + paint("0;31", f"x {json.dumps(args)[:40]}"),
+                          end="")
         if not finding.working and not finding.preconditions:
             req = (tool.get("inputSchema") or {}).get("required") or []
             finding.requires_args = list(req)
@@ -187,20 +234,36 @@ def main() -> int:
                     help="existing corpus to merge into (defaults to --out)")
     ap.add_argument("--max-probes", dest="max_per_tool", type=int, default=12,
                     help="max candidate calls per tool")
-    ap.add_argument("--only", default="", help="only probe tools matching this")
+    ap.add_argument("--only", default="",
+                    help="only probe tools whose name contains one of these "
+                         "comma-separated substrings")
     ap.add_argument("--report", default="", help="write a JSON report here")
     ap.add_argument("--quiet", action="store_true")
+    ap.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT,
+                    help=f"seconds to wait for each reply (default {DEFAULT_TIMEOUT:g})")
+    ap.add_argument("--version", action="version",
+                    version=f"call-anything {__version__}")
     args = ap.parse_args()
 
     verbose = not args.quiet
-    client = MCPClient(args.cmd.split())
+    paint = make_paint() if verbose else Paint(False)
+    cmd = split_command(args.cmd)
+    if not cmd:
+        print("--cmd is empty", file=sys.stderr)
+        return 2
+    try:
+        client = MCPClient(cmd, timeout=args.timeout)
+    except MCPError as exc:
+        print(f"could not start the server: {exc}", file=sys.stderr)
+        return 1
     try:
         init = client.initialize()
         info = init.get("result", {}).get("serverInfo", {})
         version = str(info.get("version", ""))
         tools = client.list_tools()
-    except Exception as exc:
+    except MCPError as exc:
         print(f"could not reach the server: {exc}", file=sys.stderr)
+        client.close()
         return 1
 
     if verbose:
@@ -210,13 +273,26 @@ def main() -> int:
 
     if not tools:
         print("server exposed no tools", file=sys.stderr)
+        client.close()
         return 2
 
     if args.only:
-        tools = [t for t in tools if args.only in (t.get("name") or "")]
+        needles = [n.strip().lower() for n in args.only.split(",") if n.strip()]
+        tools = [t for t in tools
+                 if any(n in (t.get("name") or "").lower() for n in needles)]
+        if not tools:
+            print(f"no tool name matches {args.only!r}", file=sys.stderr)
+            client.close()
+            return 2
 
     today = datetime.date.today().isoformat()
-    findings = probe_server(client, tools, args.max_per_tool, verbose=verbose)
+    try:
+        findings = probe_server(client, tools, args.max_per_tool,
+                                verbose=verbose, paint=paint)
+    finally:
+        # The server process used to outlive the harness: nothing closed it
+        # on any path, so `node ... mcp` kept running after the run.
+        client.close()
 
     entries = build_entries(args.server, version, tools, findings, today)
 
@@ -246,17 +322,7 @@ def main() -> int:
         existing.append(e)
         kept += 1
 
-    import yaml
-    doc = {"version": 1, "calls": []}
-    for e in existing:
-        d = e.to_dict()
-        d.pop("call_id", None)
-        d.pop("is_verified", None)
-        doc["calls"].append(d)
-    os.makedirs(os.path.dirname(os.path.abspath(target)) or ".", exist_ok=True)
-    with open(target, "w", encoding="utf-8") as fh:
-        yaml.safe_dump(doc, fh, sort_keys=False, allow_unicode=True,
-                       default_flow_style=False, width=100)
+    core.dump_corpus(existing, target)
 
     working = sum(1 for f in findings.values() if f.working)
     precond = sum(1 for f in findings.values() if f.preconditions and not f.working)

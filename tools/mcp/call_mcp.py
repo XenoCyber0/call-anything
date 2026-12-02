@@ -29,14 +29,21 @@ REPO_ROOT = os.path.dirname(_TOOLS)                       # repo root
 sys.path.insert(0, _TOOLS)
 
 import call_core as core          # noqa: E402
-from call_profile import profile_tool, summarize  # noqa: E402
+from call_profile import profile_tool  # noqa: E402
+from version import __version__    # noqa: E402
 CORPUS_PATH = os.environ.get(
     "CALL_ANYTHING_CORPUS", os.path.join(REPO_ROOT, "data", "calls.yaml")
 )
 
 SERVER_NAME = "call-anything"
-SERVER_VERSION = "0.1.0"
+SERVER_VERSION = __version__
+
+# The MCP spec has the server answer with the version it will use. Clients
+# pin one at initialize time and drop the connection if the answer is a
+# version they do not implement, so echoing the client's own choice (when
+# we speak it) is what keeps newer harnesses working against this server.
 PROTOCOL_VERSION = "2024-11-05"
+SUPPORTED_PROTOCOLS = ("2024-11-05", "2025-03-26", "2025-06-18")
 
 TOOLS = [
     {
@@ -81,15 +88,18 @@ TOOLS = [
     {
         "name": "get_call",
         "description": (
-            "Get one verified call by its id, including the full recorded "
-            "evidence output."
+            "Get one verified call by its id or its call_id, including the "
+            "full recorded evidence output."
         ),
         "inputSchema": {
             "type": "object",
             "properties": {
                 "id": {
                     "type": "string",
-                    "description": "Entry id, e.g. 'rea-list_architectures'.",
+                    "description": (
+                        "Entry id (e.g. 'rea-list_architectures') or the "
+                        "call_id hash returned by find_call."
+                    ),
                 }
             },
             "required": ["id"],
@@ -121,18 +131,21 @@ TOOLS = [
         "name": "list_tools_of",
         "description": (
             "List the tools a known server exposes, along with the number of "
-            "verified calls known for each. Use to find which tools have "
-            "a known-good invocation."
+            "verified calls known for each. With no server, list the servers "
+            "the corpus covers. Use to find which tools have a known-good "
+            "invocation."
         ),
         "inputSchema": {
             "type": "object",
             "properties": {
                 "server": {
                     "type": "string",
-                    "description": "Server name, e.g. 'rea'.",
+                    "description": (
+                        "Server name, e.g. 'rea'. Omit to list servers."
+                    ),
                 }
             },
-            "required": ["server"],
+            "required": [],
         },
     },
     {
@@ -199,7 +212,27 @@ def _text_result(payload: dict, is_error: bool = False) -> dict:
 
 
 def _load() -> list[core.CallEntry]:
-    return core.load_corpus(CORPUS_PATH)
+    """Load the corpus, reusing the parse when the file has not changed.
+
+    Every tool call used to re-read and re-parse the whole YAML corpus. A
+    page of `find_call` results cost one YAML parse per request; now only
+    the first request after a write (or an edit) does. The signature is
+    (path, mtime_ns, size), which changes on every atomic rewrite.
+    """
+    try:
+        st = os.stat(CORPUS_PATH)
+        signature = (st.st_mtime_ns, st.st_size)
+    except OSError:
+        signature = None
+    if _CACHE["signature"] is not None and _CACHE["signature"] == signature:
+        return _CACHE["entries"]
+    entries = core.load_corpus(CORPUS_PATH)
+    _CACHE["signature"] = signature
+    _CACHE["entries"] = entries
+    return entries
+
+
+_CACHE: dict = {"signature": None, "entries": []}
 
 
 def _entry_brief(e: core.CallEntry) -> dict:
@@ -237,6 +270,11 @@ def _t_get_call(args: dict) -> dict:
     entries = _load()
     e = core.get_entry(entries, args.get("id", ""))
     if e is None:
+        # Agents often keep the `call_id` from a find_call result and have
+        # no idea what the entry is called; resolving by hash turns that
+        # into a hit instead of a dead end.
+        e = core.find_by_call_id(entries, args.get("id", ""))
+    if e is None:
         return {"error": f"no entry with id {args.get('id')!r}"}
     return e.to_dict()
 
@@ -268,6 +306,25 @@ def _t_list_tools_of(args: dict) -> dict:
         else:
             rec["claimed_calls"] += 1
         rec["ids"].append(e.id)
+    if not server:
+        # No server named: report every server instead of silently
+        # mixing all of their tools into one ambiguous list.
+        servers: dict[str, dict] = {}
+        for e in entries:
+            rec = servers.setdefault(
+                e.server, {"server": e.server, "tools": 0, "verified_calls": 0}
+            )
+            rec["tools"] = len(
+                {x.tool for x in entries if x.server == e.server}
+            )
+            if e.is_verified:
+                rec["verified_calls"] += 1
+        return {
+            "server": "",
+            "tool_count": 0,
+            "servers": sorted(servers.values(), key=lambda s: s["server"]),
+            "hint": "pass `server` for the per-tool breakdown",
+        }
     return {
         "server": args.get("server", ""),
         "tool_count": len(by_tool),
@@ -285,11 +342,17 @@ def _t_record_call(args: dict) -> dict:
 
     if not server or not tool:
         return {"error": "server and tool are required"}
-    if not evidence:
+    if not isinstance(arguments, dict):
+        return {"error": "arguments must be a JSON object"}
+    if not isinstance(evidence, str) or not evidence.strip():
         return {"error": "evidence is required: a call without a recorded "
                          "result is a claim, not a verified call"}
-    if not summary:
+    if not isinstance(summary, str) or not summary.strip():
         return {"error": "summary is required"}
+    try:
+        json.dumps(arguments)
+    except (TypeError, ValueError) as exc:
+        return {"error": f"arguments are not valid JSON: {exc}"}
 
     existing = core.find_by_call(entries, server, tool, arguments)
     if existing is not None:
@@ -299,21 +362,28 @@ def _t_record_call(args: dict) -> dict:
             "existing": _entry_brief(existing),
         }
 
+    tags = [t.strip().lower() for t in (args.get("tags") or []) if str(t).strip()]
+
     eid = core.next_id(entries, server, tool)
     entry = core.CallEntry(
         id=eid,
         server=server,
         tool=tool,
         arguments=arguments,
-        summary=summary,
-        evidence=evidence,
+        summary=summary.strip(),
+        # Same cap as every other writer: one enormous result must not make
+        # the corpus unpleasant to read or copy into an agent's context.
+        evidence=evidence[:2000],
         verified_by="recorded",
         verified_at=_today(),
         server_version=args.get("server_version", "") or "",
-        tags=list(args.get("tags") or []),
+        tags=sorted(set(tags)),
     )
     entries.append(entry)
-    _write_corpus(entries)
+    try:
+        _write_corpus(entries)
+    except Exception as exc:
+        return {"error": f"could not write the corpus: {exc}"}
     index_status = _regenerate_index()
     return {
         "ok": True,
@@ -361,18 +431,11 @@ def _today() -> str:
 
 
 def _write_corpus(entries: list[core.CallEntry]) -> None:
-    import yaml
-    doc = {
-        "version": 1,
-        "calls": [e.to_dict() for e in entries],
-    }
-    # strip derived fields on write
-    for c in doc["calls"]:
-        c.pop("call_id", None)
-        c.pop("is_verified", None)
-    with open(CORPUS_PATH, "w", encoding="utf-8") as fh:
-        yaml.safe_dump(doc, fh, sort_keys=False, allow_unicode=True,
-                       default_flow_style=False, width=100)
+    # Atomic: a crash mid-write must never truncate the corpus.
+    core.dump_corpus(entries, CORPUS_PATH)
+    # Force the next read to reparse even if the mtime resolution is coarse.
+    _CACHE["signature"] = None
+    _CACHE["entries"] = []
 
 
 def _index_path() -> str:
@@ -435,15 +498,47 @@ def _resp(req_id, result=None, error=None) -> dict:
     return out
 
 
+def _negotiate_version(params: dict) -> str:
+    """Pick the protocol version to answer `initialize` with.
+
+    A client sends the version it wants. If we speak it, echo it; if we
+    do not, answer with our latest and let the client decide whether to
+    continue. Answering with a hardcoded old version made newer clients
+    log a protocol mismatch on every connection.
+    """
+    wanted = params.get("protocolVersion") if isinstance(params, dict) else None
+    if isinstance(wanted, str) and wanted in SUPPORTED_PROTOCOLS:
+        return wanted
+    # Unknown or missing: answer with the baseline every MCP client has
+    # implemented since the stdio transport shipped.
+    return PROTOCOL_VERSION
+
+
+def _is_request(req: dict) -> bool:
+    """A JSON-RPC request has an id; a notification does not."""
+    return "id" in req and req.get("id") is not None
+
+
 def handle(req: dict) -> dict | None:
+    """Handle one JSON-RPC message.
+
+    Returns a response, or None when the message must not be answered
+    (every notification, per the spec). Answering a notification with an
+    `"id": null` error used to make strict clients log protocol errors on
+    every `notifications/*` message they sent.
+    """
+    if not isinstance(req, dict):
+        return _resp(None, error={"code": -32600, "message": "invalid request"})
+
     method = req.get("method")
     req_id = req.get("id")
     params = req.get("params") or {}
 
     if method == "initialize":
+        version = _negotiate_version(params)
         return _resp(req_id, {
-            "protocolVersion": PROTOCOL_VERSION,
-            "capabilities": {"tools": {}},
+            "protocolVersion": version,
+            "capabilities": {"tools": {"listChanged": False}},
             "serverInfo": {"name": SERVER_NAME, "version": SERVER_VERSION},
             "instructions": (
                 "Call-Anything holds VERIFIED working invocations of MCP "
@@ -454,7 +549,12 @@ def handle(req: dict) -> dict | None:
             ),
         })
 
-    if method in ("notifications/initialized", "notifications/cancelled"):
+    if method in (
+        "notifications/initialized",
+        "notifications/cancelled",
+        "notifications/roots/list_changed",
+        "notifications/progress",
+    ):
         return None
 
     if method == "ping":
@@ -464,10 +564,17 @@ def handle(req: dict) -> dict | None:
         return _resp(req_id, {"tools": TOOLS})
 
     if method == "tools/call":
+        if not isinstance(params, dict):
+            return _resp(req_id, error={
+                "code": -32602, "message": "params must be an object"})
         name = params.get("name")
         args = params.get("arguments")
-        if not isinstance(args, dict):
+        if args is None:
             args = {}
+        if not isinstance(args, dict):
+            return _resp(req_id, result=_text_result(
+                {"error": "arguments must be an object", "tool": name},
+                is_error=True))
         handler = HANDLERS.get(name)
         if handler is None:
             return _resp(req_id, result=_text_result(
@@ -502,28 +609,72 @@ def handle(req: dict) -> dict | None:
     if method == "prompts/list":
         return _resp(req_id, {"prompts": []})
 
+    if not _is_request(req):
+        # An unknown notification: ignore it. Only requests get an error.
+        return None
+
     return _resp(req_id, error={
         "code": -32601,
         "message": f"method not found: {method}",
     })
 
 
+def handle_message(msg) -> dict | list | None:
+    """Handle one decoded JSON value, which may be a batch."""
+    if isinstance(msg, list):
+        # JSON-RPC 2.0 batching. Some clients and test harnesses send a
+        # batch; the server used to ignore the whole array silently.
+        if not msg:
+            return _resp(None, error={
+                "code": -32600, "message": "empty batch"})
+        out = [r for r in (handle(m) for m in msg) if r is not None]
+        return out or None
+    return handle(msg)
+
+
+def _write(resp) -> None:
+    # ensure_ascii=False keeps non-ASCII evidence readable; stdout is
+    # reconfigured to UTF-8 in main() so this cannot fail on a Windows
+    # console code page.
+    sys.stdout.write(json.dumps(resp, ensure_ascii=False) + "\n")
+    sys.stdout.flush()
+
+
 def main() -> None:
+    if len(sys.argv) > 1 and sys.argv[1] in ("--version", "-V"):
+        print(f"{SERVER_NAME} {SERVER_VERSION}")
+        return
+
+    # Windows defaults stdio to the console code page, which mangles UTF-8
+    # evidence and can crash on a character the corpus legitimately holds.
+    for stream, kwargs in (
+        (sys.stdin, {"encoding": "utf-8", "errors": "replace"}),
+        (sys.stdout, {"encoding": "utf-8", "errors": "strict"}),
+    ):
+        try:
+            stream.reconfigure(**kwargs)
+        except (AttributeError, ValueError):  # pragma: no cover - old Python
+            pass
+
     for line in sys.stdin:
         line = line.strip()
         if not line:
             continue
         try:
-            req = json.loads(line)
+            msg = json.loads(line)
         except json.JSONDecodeError:
-            sys.stdout.write(json.dumps(_resp(None, error={
-                "code": -32700, "message": "parse error"})) + "\n")
-            sys.stdout.flush()
+            _write(_resp(None, error={
+                "code": -32700, "message": "parse error"}))
             continue
-        resp = handle(req)
+        try:
+            resp = handle_message(msg)
+        except Exception as exc:  # pragma: no cover - last-resort guard
+            resp = _resp(None, error={
+                "code": -32603,
+                "message": f"internal error: {type(exc).__name__}: {exc}",
+            })
         if resp is not None:
-            sys.stdout.write(json.dumps(resp) + "\n")
-            sys.stdout.flush()
+            _write(resp)
 
 
 if __name__ == "__main__":

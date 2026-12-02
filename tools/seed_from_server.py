@@ -12,15 +12,60 @@ whole point: an entry exists only because a call was made and worked.
 from __future__ import annotations
 
 import argparse
+import collections
 import json
 import os
+import queue
+import shlex
 import subprocess
 import sys
+import threading
+import time
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(REPO, "tools"))
 
 import call_core as core  # noqa: E402
+from version import __version__  # noqa: E402
+
+# A server that never answers used to hang the caller forever, because a
+# bare `readline()` has no timeout. 30s is generous for a local stdio
+# server and short enough that CI fails instead of stalling.
+DEFAULT_TIMEOUT = 30.0
+
+
+def split_command(text: str) -> list[str]:
+    """Split a `--cmd` string into argv, on POSIX and Windows alike.
+
+    `text.split()` broke every quoted path, which is the normal way to
+    spawn a server on Windows:
+
+        --cmd "\"C:\\Program Files\\nodejs\\node.exe\" dist/index.js mcp"
+
+    POSIX mode handles backslashes as escapes, which mangles Windows
+    paths, so the two platforms are handled separately. In non-POSIX mode
+    shlex keeps the surrounding quotes; they are stripped here because
+    subprocess wants the raw path.
+    """
+    if not text or not text.strip():
+        return []
+    if os.name != "nt":
+        return shlex.split(text)
+    argv = shlex.split(text, posix=False)
+    out = []
+    for token in argv:
+        if len(token) >= 2 and token[0] == token[-1] and token[0] in "\"'":
+            token = token[1:-1]
+        out.append(token)
+    return out
+
+
+class MCPError(RuntimeError):
+    """The server could not be started, or it went away mid-request."""
+
+
+class MCPTimeout(MCPError):
+    """The server did not answer within the timeout."""
 
 
 def resolve_command(cmd: list[str]) -> list[str]:
@@ -45,19 +90,23 @@ def resolve_command(cmd: list[str]) -> list[str]:
         return cmd
 
     # Resolve against PATH, honouring PATHEXT.
+    #
+    # Extensions are tried in PATHEXT order *within each directory*. The
+    # first version kept a single global `seen` set across directories, so
+    # after the first directory the bare (no-extension) candidate was never
+    # tried again -- a command that only existed later on PATH resolved to
+    # whatever matched in an earlier directory, or not at all.
     path_env = os.environ.get("PATH", "")
-    exts = [""]
     pathext = os.environ.get("PATHEXT", "")
-    if pathext:
-        exts += [e.lower() for e in pathext.split(os.pathsep) if e]
-    seen = set()
+    exts = [""]
+    for ext in pathext.split(os.pathsep):
+        ext = ext.strip().lower()
+        if ext and ext not in exts:
+            exts.append(ext)
     for directory in path_env.split(os.pathsep):
         if not directory:
             continue
         for ext in exts:
-            if ext in seen:
-                continue
-            seen.add(ext)
             candidate = os.path.join(directory, exe + ext)
             if os.path.isfile(candidate):
                 return [candidate] + list(cmd[1:])
@@ -66,57 +115,170 @@ def resolve_command(cmd: list[str]) -> list[str]:
 
 
 class MCPClient:
-    """Minimal MCP stdio client."""
+    """Minimal MCP stdio client with a hard timeout on every request.
 
-    def __init__(self, cmd: list[str]):
-        self.proc = subprocess.Popen(
-            resolve_command(cmd),
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-            text=True,
-            bufsize=1,
-        )
+    stdout is drained by a background thread into a queue, so a request can
+    wait with a deadline instead of blocking in `readline()` forever. This
+    is what keeps one hung tool from wedging the harness and the CI job
+    that runs it.
+
+    stderr is drained too, into a rolling buffer, instead of being sent to
+    DEVNULL: when a server dies at startup, its traceback is the only
+    useful diagnostic, and it used to be thrown away.
+    """
+
+    def __init__(
+        self,
+        cmd: list[str],
+        timeout: float = DEFAULT_TIMEOUT,
+        capture_stderr: bool = True,
+    ):
+        self.timeout = float(timeout) if timeout else DEFAULT_TIMEOUT
         self._id = 0
+        self._closed = False
+        self._stderr_tail: collections.deque[str] = collections.deque(maxlen=40)
+        try:
+            self.proc = subprocess.Popen(
+                resolve_command(list(cmd)),
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE if capture_stderr else subprocess.DEVNULL,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                bufsize=1,
+            )
+        except (FileNotFoundError, NotADirectoryError, PermissionError) as exc:
+            raise MCPError(f"could not start {cmd[0]!r}: {exc}") from exc
+        self._lines: "queue.Queue[str | None]" = queue.Queue()
+        self._out_thread = threading.Thread(
+            target=self._pump_stdout, name="mcp-stdout", daemon=True
+        )
+        self._err_thread = None
+        if capture_stderr:
+            self._err_thread = threading.Thread(
+                target=self._pump_stderr, name="mcp-stderr", daemon=True
+            )
+            self._err_thread.start()
+        self._out_thread.start()
+
+    # -- plumbing ------------------------------------------------------
+
+    def _pump_stdout(self) -> None:
+        try:
+            assert self.proc.stdout is not None
+            for line in self.proc.stdout:
+                self._lines.put(line)
+        except Exception:  # pragma: no cover - defensive
+            pass
+        finally:
+            self._lines.put(None)
+
+    def _pump_stderr(self) -> None:
+        try:
+            assert self.proc.stderr is not None
+            for line in self.proc.stderr:
+                line = line.rstrip()
+                if line:
+                    self._stderr_tail.append(line)
+        except Exception:  # pragma: no cover - defensive
+            pass
+
+    def stderr_tail(self, n: int = 3) -> list[str]:
+        """The last few lines the server wrote to stderr."""
+        return list(self._stderr_tail)[-n:]
+
+    def _diagnostics(self) -> str:
+        tail = self.stderr_tail()
+        return ("stderr: " + " | ".join(tail)) if tail else "no stderr output"
 
     def _send(self, obj: dict) -> None:
-        assert self.proc.stdin
-        self.proc.stdin.write(json.dumps(obj) + "\n")
-        self.proc.stdin.flush()
+        if self.proc.stdin is None:
+            raise MCPError("server stdin is closed")
+        if self.proc.poll() is not None:
+            raise MCPError(
+                f"server exited with code {self.proc.returncode} "
+                f"({self._diagnostics()})"
+            )
+        try:
+            self.proc.stdin.write(json.dumps(obj) + "\n")
+            self.proc.stdin.flush()
+        except (BrokenPipeError, ValueError, OSError) as exc:
+            raise MCPError(
+                f"could not write to server ({self._diagnostics()}): {exc}"
+            ) from exc
 
-    def _read(self):
-        assert self.proc.stdout
+    def _read(self, deadline: float):
+        """Return the next parsed JSON message, or raise on timeout/EOF."""
         while True:
-            line = self.proc.stdout.readline()
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise MCPTimeout(
+                    f"no reply within {self.timeout:g}s "
+                    f"({self._diagnostics()})"
+                )
+            try:
+                line = self._lines.get(timeout=remaining)
+            except queue.Empty:
+                raise MCPTimeout(
+                    f"no reply within {self.timeout:g}s "
+                    f"({self._diagnostics()})"
+                )
+            if line is None:
+                raise MCPError(
+                    "server closed the connection "
+                    f"({self._diagnostics()})"
+                )
+            line = line.strip()
             if not line:
-                return None
+                continue
             try:
                 return json.loads(line)
             except json.JSONDecodeError:
+                # Not JSON-RPC: servers log to stdout by mistake. Keep
+                # looking rather than treating noise as a reply.
+                self._stderr_tail.append(f"non-JSON stdout: {line[:200]}")
                 continue
 
-    def request(self, method: str, params: dict | None = None):
+    def request(
+        self, method: str, params: dict | None = None, timeout: float | None = None
+    ):
         self._id += 1
-        self._send({
-            "jsonrpc": "2.0", "id": self._id, "method": method,
-            "params": params or {},
-        })
+        req_id = self._id
+        deadline = time.monotonic() + (self.timeout if timeout is None else timeout)
+        self._send(
+            {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "method": method,
+                "params": params or {},
+            }
+        )
         while True:
-            msg = self._read()
-            if msg is None:
-                raise RuntimeError(f"server closed during {method}")
-            if msg.get("id") == self._id:
+            msg = self._read(deadline)
+            if not isinstance(msg, dict):
+                continue
+            if msg.get("id") == req_id:
                 return msg
+            # A notification or a stale reply: not ours, keep waiting.
 
     def notify(self, method: str, params: dict | None = None) -> None:
         self._send({"jsonrpc": "2.0", "method": method, "params": params or {}})
 
+    # -- protocol ------------------------------------------------------
+
     def initialize(self):
-        r = self.request("initialize", {
-            "protocolVersion": "2024-11-05",
-            "capabilities": {},
-            "clientInfo": {"name": "call-anything-seeder", "version": "0.1.0"},
-        })
+        r = self.request(
+            "initialize",
+            {
+                "protocolVersion": "2024-11-05",
+                "capabilities": {},
+                "clientInfo": {
+                    "name": "call-anything-seeder",
+                    "version": __version__,
+                },
+            },
+        )
         self.notify("notifications/initialized")
         return r
 
@@ -124,16 +286,47 @@ class MCPClient:
         r = self.request("tools/list", {})
         return r.get("result", {}).get("tools", [])
 
-    def call(self, name: str, arguments: dict):
-        r = self.request("tools/call", {"name": name, "arguments": arguments})
-        return r
+    def call(self, name: str, arguments: dict, timeout: float | None = None):
+        return self.request(
+            "tools/call", {"name": name, "arguments": arguments}, timeout=timeout
+        )
 
-    def close(self):
+    # -- lifecycle -----------------------------------------------------
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
         try:
-            self.proc.terminate()
-            self.proc.wait(timeout=5)
+            if self.proc.stdin is not None:
+                self.proc.stdin.close()
         except Exception:
-            self.proc.kill()
+            pass
+        try:
+            if self.proc.poll() is None:
+                self.proc.terminate()
+                try:
+                    self.proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    self.proc.kill()
+                    self.proc.wait(timeout=5)
+        except Exception:  # pragma: no cover - defensive
+            pass
+        for stream in (self.proc.stdout, self.proc.stderr):
+            try:
+                if stream is not None:
+                    stream.close()
+            except Exception:
+                pass
+        for thread in (self._out_thread, self._err_thread):
+            if thread is not None:
+                thread.join(timeout=2)
+
+    def __enter__(self) -> "MCPClient":
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.close()
 
 
 def summarize_result(resp: dict) -> tuple[bool, str]:
@@ -159,39 +352,68 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--server", required=True)
     ap.add_argument("--cmd", required=True,
-                    help="command to launch the MCP server (shell-split)")
+                    help="command to launch the MCP server (shell-split, "
+                         "quotes allowed)")
     ap.add_argument("--call", action="append", default=[],
                     help="tool name (repeatable)")
     ap.add_argument("--args", action="append", default=[],
                     help="JSON object for the matching --call (repeatable)")
     ap.add_argument("--summary", action="append", default=[])
     ap.add_argument("--tags", default="")
-    ap.add_argument("--version", default="")
+    ap.add_argument("--server-version", dest="srv_version", default="",
+                    help="override the version recorded on the entry")
+    ap.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT,
+                    help=f"seconds to wait for each reply (default {DEFAULT_TIMEOUT:g})")
     ap.add_argument("--corpus", default=os.path.join(REPO, "data", "calls.yaml"))
     ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--version", action="version",
+                    version=f"call-anything {__version__}")
     args = ap.parse_args()
 
-    cmd = args.cmd.split()
-    client = MCPClient(cmd)
+    cmd = split_command(args.cmd)
+    if not cmd:
+        print("--cmd is empty", file=sys.stderr)
+        return 2
+    try:
+        client = MCPClient(cmd, timeout=args.timeout)
+    except MCPError as exc:
+        print(f"could not start the server: {exc}", file=sys.stderr)
+        return 1
+
+    results = []
+    version = ""
     try:
         init = client.initialize()
         srv = init.get("result", {}).get("serverInfo", {})
-        version = args.version or srv.get("version", "")
+        version = args.srv_version or srv.get("version", "")
         tools = {t["name"]: t for t in client.list_tools()}
         print(f"connected to {srv.get('name')} {srv.get('version')}")
         print(f"{len(tools)} tools advertised")
 
         arg_map = {}
         for i, a in enumerate(args.args):
-            arg_map.setdefault(i, json.loads(a))
+            try:
+                arg_map[i] = json.loads(a)
+            except json.JSONDecodeError as exc:
+                print(f"--args #{i + 1} is not valid JSON: {exc}", file=sys.stderr)
+                return 2
+        if len(args.args) > len(args.call):
+            print(
+                f"warning: {len(args.args) - len(args.call)} --args value(s) "
+                f"have no matching --call and are ignored",
+                file=sys.stderr,
+            )
 
-        results = []
         for i, tool_name in enumerate(args.call):
             if tool_name not in tools:
                 print(f"  SKIP {tool_name}: not advertised by this server")
                 continue
             call_args = arg_map.get(i, {})
-            resp = client.call(tool_name, call_args)
+            try:
+                resp = client.call(tool_name, call_args)
+            except MCPError as exc:
+                print(f"  FAIL {tool_name} -> {exc}", file=sys.stderr)
+                continue
             ok, evidence = summarize_result(resp)
             status = "OK " if ok else "FAIL"
             print(f"  {status} {tool_name} -> {evidence[:90]!r}")
@@ -204,6 +426,9 @@ def main() -> int:
                 "summary": (args.summary[i] if i < len(args.summary)
                             else f"verified call to {tool_name}"),
             })
+    except MCPError as exc:
+        print(f"server error: {exc}", file=sys.stderr)
+        return 1
     finally:
         client.close()
 
@@ -245,15 +470,7 @@ def main() -> int:
         return 0
 
     import yaml
-    doc = {"version": 1, "calls": []}
-    for e in entries:
-        d = e.to_dict()
-        d.pop("call_id", None)
-        d.pop("is_verified", None)
-        doc["calls"].append(d)
-    with open(args.corpus, "w", encoding="utf-8") as fh:
-        yaml.safe_dump(doc, fh, sort_keys=False, allow_unicode=True,
-                       default_flow_style=False, width=100)
+    core.dump_corpus(entries, args.corpus)
     print(f"wrote {len(entries)} entries to {args.corpus}")
 
     # The corpus and CALLS.md are two views of the same data. Writing the
