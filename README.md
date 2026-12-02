@@ -1,5 +1,8 @@
 # Call-Anything
 
+[![calls](https://github.com/XenoCyber0/call-anything/actions/workflows/calls.yml/badge.svg?branch=master)](https://github.com/XenoCyber0/call-anything/actions/workflows/calls.yml)
+[![release](https://github.com/XenoCyber0/call-anything/actions/workflows/release.yml/badge.svg)](https://github.com/XenoCyber0/call-anything/actions/workflows/release.yml)
+
 **Verified working MCP tool invocations — and the harness that proves them.**
 
 `v0.2.0` · verified-corpus format `1` · MCP protocol `2024-11-05` → `2025-06-18` · Python 3.9+ · MIT
