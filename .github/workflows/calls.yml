@@ -24,14 +24,29 @@ jobs:
   # Layer 1 + the test suite. Runs on Linux and Windows because most of the
   # bugs this project has had were platform-specific: PATHEXT resolution,
   # .cmd shims, UTF-8 on a cp1252 console, CRLF vs LF in the generated index.
+  #
+  # The matrix is explicit rather than os x python because GitHub's current
+  # ubuntu image (26.04) has no Python 3.9 build in the setup-python
+  # manifest; 3.9 is verified on Windows and on ubuntu-22.04 instead.
   validate:
     name: ${{ matrix.os }} / py${{ matrix.python-version }}
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest]
-        python-version: ["3.9", "3.12", "3.13"]
+        include:
+          - os: ubuntu-latest
+            python-version: "3.12"
+          - os: ubuntu-latest
+            python-version: "3.13"
+          - os: ubuntu-22.04
+            python-version: "3.9"
+          - os: windows-latest
+            python-version: "3.9"
+          - os: windows-latest
+            python-version: "3.12"
+          - os: windows-latest
+            python-version: "3.13"
     steps:
       - uses: actions/checkout@v4
 
