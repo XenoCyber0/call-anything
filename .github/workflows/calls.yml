@@ -1,16 +1,37 @@
 name: calls
 
+# The default branch is `master`, so the previous `branches: [main]` trigger
+# meant the validator never ran on a push at all. Run on every branch, on
+# pull requests, and on demand.
 on:
   push:
-    branches: [main]
   pull_request:
+  workflow_dispatch:
+    inputs:
+      server_name:
+        description: "Server name to replay (must exist in the corpus)"
+        required: false
+        default: "rea"
+      server_cmd:
+        description: "Command that starts that server (empty = skip replay)"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
 
 jobs:
+  # Layer 1 + the test suite. Runs on Linux and Windows because most of the
+  # bugs this project has had were platform-specific: PATHEXT resolution,
+  # .cmd shims, UTF-8 on a cp1252 console, CRLF vs LF in the generated index.
   validate:
-    runs-on: ubuntu-latest
+    name: ${{ matrix.os }} / py${{ matrix.python-version }}
+    runs-on: ${{ matrix.os }}
     strategy:
+      fail-fast: false
       matrix:
-        python-version: ["3.10", "3.11", "3.12"]
+        os: [ubuntu-latest, windows-latest]
+        python-version: ["3.9", "3.12", "3.13"]
     steps:
       - uses: actions/checkout@v4
 
@@ -27,21 +48,12 @@ jobs:
       - name: Run the test suite
         run: python -m unittest discover -s tools -p "test_*.py" -v
 
-  # Layer 2: a server author runs the harness in their own CI to check
-  # that the calls this repo documents for their server still work.
-  #
-  # The pattern is the distribution mechanism: every server that runs this
-  # job contributes a verified corpus, and the corpus grows without anyone
-  # having to write anything down.
-  #
-  # Copy this block into your own repo to use it:
-  #
-  #   - run: python -m pip install pyyaml
-  #   - run: |
-  #       python tools/harness.py --server my-server \
-  #         --cmd "node ./dist/index.js" \
-  #         --out calls.yaml --report harness-report.json
+  # Layer 2, made real. The previous version of this job probed a server that
+  # does not exist in the repository (${{ env.REA_DIR }} was never set), so it
+  # failed on every run. Instead, probe this repository's own MCP server: a
+  # real stdio MCP server, started from this checkout, with no network.
   harness:
+    name: harness end-to-end
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -52,18 +64,27 @@ jobs:
 
       - run: python -m pip install --upgrade pip pyyaml
 
+      - name: Point the probed server at a throwaway corpus
+        # The harness talks to call-anything itself. Without this, probing
+        # `record_call` would write into the repository corpus.
+        run: |
+          mkdir -p /tmp/probe
+          cp data/calls.yaml /tmp/probe/calls.yaml
+          echo "CALL_ANYTHING_CORPUS=/tmp/probe/calls.yaml" >> "$GITHUB_ENV"
+
       - name: Probe the reference server and build a corpus
         run: |
           python tools/harness.py \
-            --server rea \
-            --cmd "node ${{ env.REA_DIR }}/scripts/rea.mjs mcp" \
-            --out /tmp/generated.yaml \
-            --report /tmp/harness-report.json
+            --server call-anything \
+            --cmd "python tools/mcp/call_mcp.py" \
+            --only "find_call,corpus_stats,call_profile,list_tools_of" \
+            --out /tmp/probe/generated.yaml \
+            --report /tmp/probe/harness-report.json
 
       - name: The generated corpus must pass the validator
         run: |
           python tools/build_calls.py --check \
-            --corpus /tmp/generated.yaml \
+            --corpus /tmp/probe/generated.yaml \
             --no-index-check
 
       - name: Upload the generated corpus and report
@@ -71,25 +92,33 @@ jobs:
         with:
           name: verified-calls
           path: |
-            /tmp/generated.yaml
-            /tmp/harness-report.json
+            /tmp/probe/generated.yaml
+            /tmp/probe/harness-report.json
 
-  # Layer 3: re-execute the recorded calls against the live server and
-  # prove the evidence is still true.
-  #
-  # This is the layer that catches FORGED evidence. The static gate can
-  # only prove evidence is present; only a replay can prove it is real.
+  # Layer 3: re-execute the recorded calls against a live third-party server
+  # and prove the evidence is still true. This needs that server, so it stays
+  # manual: run the workflow with `server_cmd` filled in. The old version was
+  # gated on `github.repository_owner == '<you>'`, which is never true, so it
+  # was dead code dressed up as a CI layer.
   replay:
-    runs-on: [self-hosted, mcp-replay]
-    if: ${{ github.repository_owner == '<you>' }}
+    name: replay against a live server
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.server_cmd != '' }}
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+
       - run: python -m pip install --upgrade pip pyyaml
-      - name: Replay every recorded call against the live server
+
+      - name: Replay every recorded call for that server
+        env:
+          SERVER_CMD: ${{ inputs.server_cmd }}
+          SERVER_NAME: ${{ inputs.server_name }}
         run: |
           python tools/verify_replay.py \
-            --server rea \
-            --cmd "node ${{ env.REA_DIR }}/scripts/rea.mjs mcp"
+            --server "$SERVER_NAME" \
+            --cmd "$SERVER_CMD" \
+            --timeout 60

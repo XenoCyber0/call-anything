@@ -1,0 +1,52 @@
+name: release
+
+# Publishing a tag publishes a release. The archives and the JSON export are
+# built from the tag itself, so a release always matches the code it names.
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - run: python -m pip install --upgrade pip pyyaml
+
+      - name: Gate the release on the corpus and the test suite
+        run: |
+          python tools/build_calls.py --check
+          python -m unittest discover -s tools -p "test_*.py"
+
+      - name: Build the archives and the JSON export
+        run: |
+          set -euo pipefail
+          VERSION="${GITHUB_REF_NAME#v}"
+          mkdir -p dist
+          git archive --format=tar.gz \
+            --prefix="call-anything-${VERSION}/" \
+            -o "dist/call-anything-${VERSION}.tar.gz" HEAD
+          git archive --format=zip \
+            --prefix="call-anything-${VERSION}/" \
+            -o "dist/call-anything-${VERSION}.zip" HEAD
+          python tools/build_calls.py --json-out dist/calls.json >/dev/null
+          ( cd dist && sha256sum ./* > SHA256SUMS )
+          ls -l dist
+
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" dist/* \
+            --title "Call-Anything ${GITHUB_REF_NAME#v}" \
+            --generate-notes

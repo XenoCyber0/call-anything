@@ -1,0 +1,8 @@
+# The generated index is compared byte-for-byte by `build_calls.py --check`.
+# Normalise line endings so a Windows checkout and a Linux CI job agree.
+* text=auto eol=lf
+
+*.gif binary
+*.png binary
+*.jpg binary
+*.zip binary
