@@ -16,7 +16,9 @@ python3 tools/seed_from_server.py \
 ```
 
 Repeat `--call` / `--args` / `--summary` for a batch; they pair by
-position.
+position. `--timeout` bounds each call (default 30 s), `--server-version`
+overrides the version written on the entry, and `--cmd` accepts quoted
+paths (`--cmd '"C:\Program Files\nodejs\node.exe" server.js'`).
 
 Output:
 

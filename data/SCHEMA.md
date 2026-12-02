@@ -87,10 +87,18 @@ This is how the corpus teaches an agent the order of operations.
 
 Enforced by `tools/build_calls.py --check` and the test suite:
 
-1. `id`, `server`, `tool` must be present and non-empty.
+0. The corpus is a mapping with `version: 1` and a `calls` list. Any other
+   version is rejected rather than silently misread.
+1. `id`, `server`, `tool` must be present and non-empty. `id` must be a
+   single token (no whitespace or control characters).
 2. `verified_by` must be one of the four values above.
 3. `evidence` present ⇔ `verified_by != claimed`.
 4. `verified_at` present whenever `verified_by != claimed`.
 5. `server_version` present whenever `verified_by == replayed`.
 6. No two entries may share a `call_id`.
-7. `CALLS.md` must match the regenerated output.
+7. `arguments` must be a mapping and `tags` a list of strings.
+8. `CALLS.md` must match the regenerated output.
+
+The derived views are never written back to the corpus: `call_id` and
+`is_verified` are computed on load. `tools/build_calls.py --json-out FILE`
+exports the same data as JSON for non-Python harnesses.

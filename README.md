@@ -2,6 +2,8 @@
 
 **Verified working MCP tool invocations — and the harness that proves them.**
 
+`v0.2.0` · verified-corpus format `1` · MCP protocol `2024-11-05` → `2025-06-18` · Python 3.9+ · MIT
+
 Two halves:
 
 1. **The corpus** — a shared store of tool calls that were *actually
@@ -18,7 +20,7 @@ fills itself as servers are tested.
 ```bash
 python3 tools/harness.py --server my-server \
     --cmd "node ./dist/index.js" \
-    --out calls.yaml --report harness-report.json
+    --out calls.yaml --report harness-report.json --timeout 30
 ```
 
 It connects to your server, reads its `tools/list`, and for every tool it
@@ -161,24 +163,35 @@ to decide whether hunting for a verified call is worth it.
 ## Install
 
 ```bash
-git clone https://github.com/<you>/call-anything
+# no clone needed to read the corpus -- but the server is a file
+git clone https://github.com/XenoCyber0/call-anything
 cd call-anything
 
-# any MCP client
+# any MCP client (Claude Code, Codex, Cursor, VS Code, opencode, ...)
 claude mcp add call-anything -- python3 "$PWD/tools/mcp/call_mcp.py"
-# or opencode / cursor / hermes: same command, stdio transport
+
+# Windows: use `python` instead of `python3`
+claude mcp add call-anything -- python "%CD%\tools\mcp\call_mcp.py"
 ```
 
+`.mcp.json` in the repository root is the same thing in file form, for
+clients that read a project-scoped config.
+
 Requirements: Python 3.9+, PyYAML. No model, no API key, no network.
+The server speaks newline-delimited JSON-RPC 2.0 over stdio, answers
+batched requests, negotiates the protocol version the client asks for
+(`2024-11-05`, `2025-03-26`, `2025-06-18`), and never replies to a
+notification. Point it at another corpus with
+`CALL_ANYTHING_CORPUS=/path/to/calls.yaml`.
 
 ## The tools (6, ~900 tokens of schema)
 
 | tool | what it does |
 |---|---|
 | `find_call` | Find verified invocations by server / tool / tag / query |
-| `get_call` | One call in full, with the complete evidence output |
+| `get_call` | One call in full — by entry id **or** by `call_id` |
 | `call_profile` | How hard is this tool to call? Guessing cost, minimal arity |
-| `list_tools_of` | Which tools of a server have a known-good invocation? |
+| `list_tools_of` | Which tools of a server have a known-good invocation? Omit `server` to list servers |
 | `record_call` | Add a call you just executed successfully |
 | `corpus_stats` | Coverage: servers, tools, verified vs claimed |
 
@@ -200,6 +213,10 @@ python3 tools/seed_from_server.py \
 **The rule:** an entry without execution evidence is a *claim*, not a
 verified call. Claims are stored, labelled `verified_by: claimed`, and
 excluded from `find_call` by default. The corpus never pretends.
+
+`python3 tools/build_calls.py --json-out calls.json` exports the same
+corpus as JSON, with `call_id` and `is_verified` filled in, for harnesses
+and agents that are not Python.
 
 ## Write-back loop
 
@@ -233,6 +250,7 @@ tools/verify_replay.py  re-execute recorded calls, prove the evidence true
 tools/build_calls.py   validate + generate + CI gate
 tools/record_gif.py    record a live terminal session to a GIF
 playbook/              how to work with this
+CHANGELOG.md           what changed, per release
 ```
 
 ## Proven
@@ -240,12 +258,14 @@ playbook/              how to work with this
 See `docs/demo.gif` — a live recording of the whole thing, including a
 forged entry being caught.
 
-- **62 tests**, all passing
+- **106 tests**, all passing on Linux and Windows, Python 3.9–3.13
 - **18 corpus entries** across 2 servers, every one carrying real recorded output
 - **Harness on REA** (210 tools): 110 entries generated automatically —
   9 callable, 101 preconditions, 100 unproven. 108/110 replay clean.
 - **Harness on the official `server-filesystem`** (14 tools, unrelated
   codebase): 6/6 proven callable, **6/6 replay clean**, zero configuration.
+- **Harness on Call-Anything itself**, in CI: 4/4 probed tools proven
+  callable, generated corpus passes the validator.
 - 6 MCP tools, ~790 tokens of schema
 
 The two unproven REA entries are honest failures, not bugs: one depends on

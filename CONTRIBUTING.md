@@ -16,7 +16,9 @@ python3 tools/seed_from_server.py \
 ```
 
 The seeder calls the tool for real and stores the actual output. If the
-call fails, nothing is recorded — that is intentional.
+call fails, nothing is recorded — that is intentional. `--timeout` bounds
+each call (default 30 s) and `--server-version` overrides the version the
+entry is stamped with.
 
 ### Option B — by hand
 
@@ -25,6 +27,7 @@ Edit `data/calls.yaml`, then:
 ```bash
 python3 tools/build_calls.py          # validate + regenerate CALLS.md
 python3 tools/build_calls.py --check  # what CI runs
+python3 tools/build_calls.py --json-out calls.json   # for non-Python harnesses
 ```
 
 ## The rules the CI gate enforces

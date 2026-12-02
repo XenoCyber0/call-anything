@@ -12,6 +12,14 @@ python3 tools/harness.py \
   --report harness-report.json
 ```
 
+`--cmd` is parsed with shell-style quoting, so quoted paths work:
+`--cmd '"C:\Program Files\nodejs\node.exe" dist/index.js mcp'`.
+
+Every request has a deadline (`--timeout`, default 30 s). A server that
+stops answering fails the run instead of hanging it. The server's stderr
+is captured and quoted in the error, which is usually the only clue when
+a server dies during startup.
+
 ## What it does, in order
 
 1. **Connect.** Launch the server, complete the MCP handshake, read
@@ -115,5 +123,8 @@ tools are usable and which need a precondition.
 | code | meaning |
 |---|---|
 | 0 | at least one working call was found |
-| 1 | no working calls, or the server could not be reached |
-| 2 | the server exposed no tools |
+| 1 | no working calls, a request timed out, or the server could not be reached |
+| 2 | the server exposed no tools, or `--only` matched no tool name |
+
+Run one server at a time and use `--only` to keep a probe narrow, e.g.
+`--only find_call,corpus_stats` (comma-separated, case-insensitive).

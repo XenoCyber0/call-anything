@@ -31,14 +31,18 @@ the discovery round-trips.
    The repository owner commits and opens the PR. Your job is to make the
    local entry correct.
 
+7. **One huge result is not evidence.** `record_call` keeps the first 2000
+   characters. Put the part that proves the call worked at the front, not
+   a whole file dump.
+
 ## The call contract in one table
 
 | you want to | you call |
 |---|---|
 | a working invocation of a tool | `find_call` |
-| the full recorded output of one entry | `get_call` |
+| the full recorded output of one entry | `get_call` (by `id`, or by the `call_id` from a `find_call` result) |
 | how hard a tool is to call, before trying | `call_profile` |
-| which tools of a server have known-good calls | `list_tools_of` |
+| which tools of a server have known-good calls | `list_tools_of` (omit `server` to list servers) |
 | save a call that just worked | `record_call` |
 | how complete the corpus is | `corpus_stats` |
 
