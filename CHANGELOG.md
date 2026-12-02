@@ -27,8 +27,6 @@ A correctness and compatibility release. No corpus format change: format
   arguments, blank evidence, blank summaries and non-string tags are
   rejected instead of being written. Evidence is capped at 2000 chars,
   matching every other writer.
-- **Errors are errors.** Tool failures now set `isError: true` even when
-  the handler returns an `error` payload of its own.
 
 ### Fixed — corpus
 
